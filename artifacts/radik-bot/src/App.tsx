@@ -86,14 +86,28 @@ function errorText(value: unknown, fallback: string) {
 
 async function apiGet(path: string, params?: Record<string, string>) {
   const query = params ? `?${new URLSearchParams(params).toString()}` : '';
-  const response = await fetch(`${path}${query}`, { headers: API_HEADERS });
-  const payload: unknown = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    const error = new Error(errorText(payload, `Ошибка сервера: ${response.status}`));
-    if (isAiUnavailable(payload)) error.name = 'AI_UNAVAILABLE';
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 25_000);
+  try {
+    const response = await fetch(`${path}${query}`, {
+      headers: API_HEADERS,
+      signal: controller.signal,
+    });
+    const payload: unknown = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const error = new Error(errorText(payload, `Ошибка сервера: ${response.status}`));
+      if (isAiUnavailable(payload)) error.name = 'AI_UNAVAILABLE';
+      throw error;
+    }
+    return payload;
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      throw new Error('Pocket Option не ответил за 25 секунд. Попробуйте ещё раз.');
+    }
     throw error;
+  } finally {
+    window.clearTimeout(timeout);
   }
-  return payload;
 }
 
 async function apiPost(path: string, body: Record<string, unknown>) {

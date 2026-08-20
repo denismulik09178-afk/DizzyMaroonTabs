@@ -22,6 +22,7 @@ import logging
 import threading
 import statistics
 import random
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from typing import Optional, Tuple, List
 
 from dotenv import load_dotenv
@@ -45,6 +46,8 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
 SIGNAL_DURATION_SEC = int(os.getenv("SIGNAL_DURATION_SEC", "120"))
 PAYOUT_CACHE_SEC = int(os.getenv("PAYOUT_CACHE_SEC", "30"))
 MAX_PRICE_AGE_SEC = int(os.getenv("MAX_PRICE_AGE_SEC", "20"))
+CANDLE_FETCH_TIMEOUT_SEC = int(os.getenv("CANDLE_FETCH_TIMEOUT_SEC", "8"))
+SIGNAL_CANDIDATE_LIMIT = 3
 
 # OTC-пары, доступность и payout которых подтверждаются Pocket Option в runtime.
 OTC_PAIRS: List[str] = [
@@ -142,6 +145,7 @@ last_price_times: dict[str, float] = {}
 payout_cache: dict[str, float] = {}
 payout_cache_at = 0.0
 market_lock = threading.Lock()
+candle_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="candle-fetch")
 _pair_cursor = 0
 
 
@@ -159,9 +163,18 @@ def _market_snapshot(active: str) -> dict:
     ok = False
     for attempt in range(2):
         try:
-            ok = bool(api.get_candles(active, 60, count=60, count_request=1))
+            future = candle_executor.submit(
+                api.get_candles, active, 60, count=60, count_request=1
+            )
+            ok = bool(future.result(timeout=CANDLE_FETCH_TIMEOUT_SEC))
             if ok:
                 break
+        except FutureTimeoutError:
+            log.warning(
+                "get_candles(%s) timeout after %ss",
+                active,
+                CANDLE_FETCH_TIMEOUT_SEC,
+            )
         except Exception as exc:
             log.warning("get_candles(%s) attempt %s: %s", active, attempt + 1, exc)
         time.sleep(0.35)
@@ -535,7 +548,7 @@ def signal():
             random.shuffle(rest[:1]) if rest else None
             candidates.extend(rest)
 
-            for active in candidates[:10]:
+            for active in candidates[:SIGNAL_CANDIDATE_LIMIT]:
                 try:
                     snapshot = _market_snapshot(active)
                     analysis = _analyze(snapshot, recovery_count)
