@@ -1,0 +1,1 @@
+- [Pocket Option market data](pocketoption-market-data.md) — use fresh history ticks and runtime per-pair payout; never assume a global payout or settle from stale quotes.

@@ -43,9 +43,10 @@ DEMO = os.getenv("POCKET_DEMO", "true").lower() in ("1", "true", "yes")
 API_PORT = int(os.getenv("API_PORT", "8765"))
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
 SIGNAL_DURATION_SEC = int(os.getenv("SIGNAL_DURATION_SEC", "120"))
-MIN_PAYOUT = 92
+PAYOUT_CACHE_SEC = int(os.getenv("PAYOUT_CACHE_SEC", "30"))
+MAX_PRICE_AGE_SEC = int(os.getenv("MAX_PRICE_AGE_SEC", "20"))
 
-# OTC-пары с типичной выплатой ~92% на Pocket Option
+# OTC-пары, доступность и payout которых подтверждаются Pocket Option в runtime.
 OTC_PAIRS: List[str] = [
     "EURUSD_otc", "GBPUSD_otc", "USDJPY_otc", "AUDUSD_otc", "USDCAD_otc",
     "USDCHF_otc", "NZDUSD_otc", "EURGBP_otc", "EURJPY_otc", "GBPJPY_otc",
@@ -137,6 +138,10 @@ signal_lock = threading.Lock()
 active_signal: Optional[dict] = None
 recovery_count = 0
 last_prices: dict[str, float] = {}
+last_price_times: dict[str, float] = {}
+payout_cache: dict[str, float] = {}
+payout_cache_at = 0.0
+market_lock = threading.Lock()
 _pair_cursor = 0
 
 
@@ -172,11 +177,33 @@ def _market_snapshot(active: str) -> dict:
     closes = [float(v) for v in frame["close"].tail(30).tolist()]
     highs = [float(v) for v in frame["high"].tail(30).tolist()]
     lows = [float(v) for v in frame["low"].tail(30).tolist()]
-    last_prices[active] = closes[-1]
+
+    # The last candle close can lag behind the live quote by up to a full
+    # minute. PocketOptionAPI also exposes the most recent tick in history.
+    history = market.get("history") or []
+    live_price = None
+    live_timestamp = None
+    for item in reversed(history):
+        if isinstance(item, dict) and item.get("price") is not None:
+            live_price = float(item["price"])
+            live_timestamp = float(item.get("time") or 0)
+            break
+    if live_price is None:
+        raise RuntimeError(f"Нет live-котировки по {active}")
+
+    now = time.time()
+    age = max(0.0, now - live_timestamp) if live_timestamp else None
+    if age is not None and age > MAX_PRICE_AGE_SEC:
+        raise RuntimeError(
+            f"Котировка {active} устарела на {int(age)} сек."
+        )
+    last_prices[active] = live_price
+    last_price_times[active] = now
 
     return {
         "active": active,
-        "price": closes[-1],
+        "price": live_price,
+        "price_age_sec": round(age, 2) if age is not None else None,
         "closes": closes,
         "highs": highs,
         "lows": lows,
@@ -200,6 +227,65 @@ def _cached_price(active: str) -> Optional[float]:
         except Exception:
             pass
     return None
+
+
+def _normalize_payout(value) -> Optional[float]:
+    if value is None:
+        return None
+    try:
+        if isinstance(value, str):
+            value = value.replace("%", "").replace(",", ".").strip()
+        payout = float(value)
+    except (TypeError, ValueError):
+        return None
+    # Some API versions return 0.92 instead of 92.
+    if 0 < payout <= 1:
+        payout *= 100
+    if payout < 0 or payout > 100:
+        return None
+    return round(payout, 2)
+
+
+def _refresh_payouts(force: bool = False) -> dict[str, float]:
+    global payout_cache, payout_cache_at
+    if not connected or api is None:
+        return payout_cache
+    if not force and payout_cache and time.time() - payout_cache_at < PAYOUT_CACHE_SEC:
+        return payout_cache
+
+    try:
+        raw = api.get_payout()
+        if isinstance(raw, str):
+            raw = json.loads(raw)
+        fresh: dict[str, float] = {}
+        if isinstance(raw, list):
+            for row in raw:
+                if isinstance(row, (list, tuple)) and len(row) >= 6:
+                    pair = str(row[1])
+                    payout = _normalize_payout(row[5])
+                    if payout is not None:
+                        fresh[pair] = payout
+                elif isinstance(row, dict):
+                    pair = row.get("pair") or row.get("active") or row.get("symbol")
+                    payout = _normalize_payout(
+                        row.get("payout") or row.get("profit") or row.get("percent")
+                    )
+                    if pair and payout is not None:
+                        fresh[str(pair)] = payout
+        if fresh:
+            payout_cache = fresh
+            payout_cache_at = time.time()
+    except Exception as exc:
+        log.warning("Не удалось обновить payout: %s", exc)
+    return payout_cache
+
+
+def _payout_for(active: str) -> Optional[float]:
+    return _refresh_payouts().get(active)
+
+
+def _payout_label(value: Optional[float]) -> Optional[str]:
+    return f"{value:g}%" if value is not None else None
 
 
 def _local_analysis(snapshot: dict, recovery: int = 0) -> dict:
@@ -403,11 +489,17 @@ def strip_proxy_prefix():
 
 @app.route("/pairs", methods=["GET"])
 def pairs():
+    payouts = _refresh_payouts(force=True)
     return jsonify({
-        "payout": f"{MIN_PAYOUT}%",
+        "payout": None,
         "duration_sec": SIGNAL_DURATION_SEC,
         "pairs": [
-            {"raw": p, "pair": _display_pair(p), "payout": f"{MIN_PAYOUT}%"}
+            {
+                "raw": p,
+                "pair": _display_pair(p),
+                "payout": _payout_label(payouts.get(p)),
+                "payout_available": p in payouts,
+            }
             for p in OTC_PAIRS
         ],
     })
@@ -415,7 +507,7 @@ def pairs():
 
 @app.route("/signal", methods=["GET"])
 def signal():
-    """Сигнал по любой OTC-паре с выплатой 92%. Ротация, не только EURUSD."""
+    """Сигнал по OTC-паре с live-ценой и runtime payout."""
     global active_signal, recovery_count
 
     preferred = request.args.get("active") or request.args.get("pair")
@@ -432,11 +524,15 @@ def signal():
             snapshot = None
             analysis = None
 
+            payouts = _refresh_payouts(force=True)
             candidates = []
             if preferred and preferred in OTC_PAIRS:
                 candidates.append(preferred)
             rest = [p for p in OTC_PAIRS if p != preferred]
-            random.shuffle(rest)
+            # Prefer pairs with a verified current payout. Do not claim a
+            # fixed 92% payout when Pocket Option reports something else.
+            rest.sort(key=lambda pair: payouts.get(pair, -1), reverse=True)
+            random.shuffle(rest[:1]) if rest else None
             candidates.extend(rest)
 
             for active in candidates[:10]:
@@ -453,6 +549,7 @@ def signal():
             if not chosen or not snapshot or not analysis:
                 raise RuntimeError(f"Не удалось собрать сигнал: {last_exc}")
 
+            payout = _payout_for(chosen)
             now = time.time()
             active_signal = {
                 "id": f"sig-{int(now)}-{chosen}",
@@ -462,9 +559,11 @@ def signal():
                 "confidence": analysis["confidence"],
                 "expiry": f"{SIGNAL_DURATION_SEC // 60} мин",
                 "duration_sec": SIGNAL_DURATION_SEC,
-                "payout": f"{MIN_PAYOUT}%",
+                "payout": _payout_label(payout),
+                "payout_value": payout,
                 "status": "ready",
                 "entry_price": float(snapshot["price"]),
+                "price_age_sec": snapshot.get("price_age_sec"),
                 "close_price": None,
                 "current_price": float(snapshot["price"]),
                 "need_overlap": False,
@@ -499,21 +598,21 @@ def price(active: str):
         active = clean + "_otc"
 
     if active not in OTC_PAIRS:
-        return jsonify({"error": f"Пара {active} не в списке 92% OTC"}), 400
+        return jsonify({"error": f"Пара {active} не в списке OTC"}), 400
 
     try:
-        current = _cached_price(active)
         try:
             snap = _market_snapshot(active)
             current = snap["price"]
         except Exception:
-            if current is None:
-                raise
+            raise
         return jsonify({
             "active": active,
             "pair": _display_pair(active),
             "price": float(current),
             "time": time.time(),
+            "price_age_sec": snap.get("price_age_sec"),
+            "stale": False,
         })
     except Exception as exc:
         return jsonify({"error": str(exc)}), 503
@@ -528,19 +627,12 @@ def signal_result():
 
     data = request.get_json(force=True) or {}
     entry_price = float(data.get("entry_price") or active_signal.get("entry_price") or 0)
-    close_price = data.get("close_price")
-    if close_price is not None:
-        close_price = float(close_price)
-    else:
-        close_price = _cached_price(active_signal["raw_pair"])
-        if close_price is None:
-            try:
-                close_price = _market_snapshot(active_signal["raw_pair"])["price"]
-            except Exception:
-                close_price = None
-
-    if close_price is None:
-        return jsonify({"error": "Цена закрытия ещё не получена"}), 503
+    # Never settle from a browser-supplied or cached quote. Fetch a fresh
+    # server-side live tick so delayed feed data cannot create a false result.
+    try:
+        close_price = _market_snapshot(active_signal["raw_pair"])["price"]
+    except Exception as exc:
+        return jsonify({"error": f"Свежая цена закрытия недоступна: {exc}"}), 503
 
     close_price = float(close_price)
     up = active_signal["direction"] == "ВВЕРХ"
@@ -575,6 +667,8 @@ def signal_result():
 
 @app.route("/health", methods=["GET"])
 def health():
+    now = time.time()
+    latest_price_at = max(last_price_times.values(), default=0.0)
     return jsonify({
         "status": "ok" if connected else "error",
         "ssid_loaded": True,
@@ -584,7 +678,8 @@ def health():
         "connected": connected,
         "ai_available": bool(os.getenv("GEMINI_API_KEY", "").strip()),
         "pairs_count": len(OTC_PAIRS),
-        "min_payout": MIN_PAYOUT,
+        "payouts_loaded": len(payout_cache),
+        "latest_price_age_sec": round(now - latest_price_at, 1) if latest_price_at else None,
         "error": last_error,
     })
 
@@ -649,7 +744,7 @@ def main():
     log.info("Demo mode : %s", bool(SSID_META.get("isDemo")))
     log.info("UID       : %s", SSID_META.get("uid"))
     log.info("Session   : %s...", (SSID_META.get("session") or "")[:16])
-    log.info("Pairs 92%% : %s", len(OTC_PAIRS))
+    log.info("OTC pairs monitored: %s", len(OTC_PAIRS))
     log.info("=" * 60)
 
     if not connect_ws():

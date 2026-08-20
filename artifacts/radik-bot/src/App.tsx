@@ -162,7 +162,7 @@ function normalizeSignal(value: unknown): Signal {
     direction,
     confidence: numberValue(payload.confidence) ?? 0,
     expiry: textValue(payload.expiry || payload.expiration, '2 мин'),
-    payout: textValue(payload.payout, '92%'),
+    payout: textValue(payload.payout, '—'),
     time: textValue(payload.time, formatTime(new Date())),
     status: textValue(payload.status, 'ready'),
     entry_price: numberValue(payload.entry_price ?? payload.entryPrice),
@@ -243,8 +243,8 @@ export default function App() {
     setConnectionStatus('connecting');
     try {
       const payload = await apiGet('/api/bot/health');
-      setConnectionStatus('online');
       const data = unwrapPayload(payload);
+      setConnectionStatus(data.connected === false ? 'offline' : 'online');
       const aiOff = isAiUnavailable(payload) || data.ai_available === false || data.aiAvailable === false;
       setAiAvailable(!aiOff);
     } catch {
@@ -550,10 +550,10 @@ export default function App() {
             {phase === 'idle' && !analyzing && (
               <div className="stage-idle">
                 <div className="idle-hero">
-                  <h1>Сигналы · OTC 92%</h1>
+                  <h1>Сигналы · OTC</h1>
                   <p>
-                    Бот сканирует все OTC-пары с выплатой 92% (не только EUR/USD),
-                    выдаёт точку входа и сразу запускает таймер с отслеживанием цены.
+                    Бот показывает актуальную выплату Pocket Option для каждой OTC-пары,
+                    выдаёт live-точку входа и сразу запускает таймер с отслеживанием цены.
                   </p>
                 </div>
                 <button
@@ -575,7 +575,7 @@ export default function App() {
             {analyzing && (
               <div className="stage-analyzing" data-testid="status-analyzing">
                 <div className="ai-spinner"><span /><span /><span /></div>
-                <h2>Сканируем OTC-пары 92%...</h2>
+                <h2>Сканируем OTC-пары и проверяем live-данные...</h2>
                 <p>Свечи · импульс · волатильность · выплата</p>
               </div>
             )}
