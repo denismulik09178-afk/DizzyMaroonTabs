@@ -33,7 +33,7 @@ paths = [ "/api/bot" ]
 localPort = 8765
 
 [services.development]
-run = "uv run gunicorn --chdir python-bot bot:app --bind 0.0.0.0:8765 --workers 1 --threads 4 --timeout 120"
+run = "uv run gunicorn --chdir python-bot wsgi:app --bind 0.0.0.0:8765 --workers 1 --threads 4 --timeout 120"
 
 [services.production]
 run = "uv run python python-bot/bot.py"
