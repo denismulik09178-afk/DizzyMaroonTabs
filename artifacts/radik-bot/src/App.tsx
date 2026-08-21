@@ -247,6 +247,7 @@ export default function App() {
   const rawPairRef = useRef<string>('');
   const resultRequestedRef = useRef(false);
   const pricePollRef = useRef<number | null>(null);
+  const priceRequestRef = useRef(false);
 
   useEffect(() => {
     const interval = window.setInterval(() => setClock(formatTime(new Date())), 1000);
@@ -283,6 +284,8 @@ export default function App() {
   const startPricePoll = useCallback((rawPair: string) => {
     stopPricePoll();
     const tick = async () => {
+      if (priceRequestRef.current) return;
+      priceRequestRef.current = true;
       try {
         const payload = await apiGet(`/api/bot/price/${encodeURIComponent(rawPair)}`);
         const data = unwrapPayload(payload);
@@ -290,6 +293,8 @@ export default function App() {
         if (price !== null) setLivePrice(price);
       } catch {
         // тихий ретрай
+      } finally {
+        priceRequestRef.current = false;
       }
     };
     void tick();
@@ -365,20 +370,29 @@ export default function App() {
     }
   }, [participantId, phase, signal, livePrice, stopPricePoll]);
 
-  // Таймер обратного отсчёта
+  // Start tracking only after the signal is rendered in the live phase.
   useEffect(() => {
-    if (countdown === null || phase !== 'live') return;
-    if (countdown <= 0) {
-      void finishSignal();
-      return;
-    }
-    const timeout = window.setTimeout(() => {
+    if (phase !== 'live' || !signal) return;
+    const rawPair = toRawPair(signal.pair, signal.raw_pair);
+    rawPairRef.current = rawPair;
+    startPricePoll(rawPair);
+    return () => stopPricePoll();
+  }, [phase, signal, startPricePoll, stopPricePoll]);
+
+  // Таймер обратного отсчёта. It is driven by the absolute end timestamp,
+  // not by repeated state decrements, so it cannot freeze at the initial value.
+  useEffect(() => {
+    if (phase !== 'live' || !signal || !timerEndRef.current) return;
+    const update = () => {
       const end = timerEndRef.current;
-      const remaining = end ? Math.max(0, Math.ceil((end - Date.now()) / 1000)) : countdown - 1;
+      const remaining = end ? Math.max(0, Math.ceil((end - Date.now()) / 1000)) : 0;
       setCountdown(remaining);
-    }, 250);
-    return () => window.clearTimeout(timeout);
-  }, [countdown, finishSignal, phase]);
+      if (remaining <= 0) void finishSignal();
+    };
+    update();
+    const interval = window.setInterval(update, 250);
+    return () => window.clearInterval(interval);
+  }, [phase, signal, finishSignal]);
 
   useEffect(() => () => stopPricePoll(), [stopPricePoll]);
 
@@ -439,16 +453,13 @@ export default function App() {
       setSignal(received);
       setAiAvailable(true);
 
-      // Сразу запускаем отслеживание: таймер + цена входа + live price
+       // Save tracking state before switching the rendered screen to live.
       entryRef.current = received.entry_price;
-      const raw = toRawPair(received.pair, received.raw_pair);
-      rawPairRef.current = raw;
       const duration = received.duration_sec || SIGNAL_SECONDS;
       timerEndRef.current = Date.now() + duration * 1000;
       setLivePrice(received.entry_price);
       setPhase('live');
       setCountdown(duration);
-      startPricePoll(raw);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Не удалось получить сигнал';
       setApiError(
